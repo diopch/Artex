@@ -1576,6 +1576,14 @@ func (i *Interceptor) Match(toolName string, input []byte) (Decision, bool) {
 		}
 		if m == argvMatched && (possible == nil || r.Action == "deny") {
 			d := persistenceDecision(r)
+			// Only a deny refusal names the matched text: ask messages
+			// persist in approval records and allow messages in audit
+			// records, and both stay exactly as configured.
+			if r.Action == "deny" {
+				if matched, _ := ruleMatchText(r, &ms); matched != "" {
+					d.Message = appendMatchedText(d.Message, matched)
+				}
+			}
 			if r.Action == "ask" {
 				// Turbo never answers for a deny rule: an ask that outranks a
 				// deny rule which matches, or may match, stays with an operator.
@@ -1687,10 +1695,15 @@ func matchBuiltinRules(rules []compiledRule, toolName string, input []byte) (Dec
 	ms := matchState{toolName: toolName, input: input}
 	for idx := range rules {
 		r := rules[idx]
-		if r.Action != "deny" || !strings.HasPrefix(r.Name, builtinRulePrefix) || !ruleMatchesState(r, &ms) {
+		if r.Action != "deny" || !strings.HasPrefix(r.Name, builtinRulePrefix) {
+			continue
+		}
+		matched, ok := ruleMatchText(r, &ms)
+		if !ok {
 			continue
 		}
 		d := persistenceDecision(r)
+		d.Message = appendMatchedText(d.Message, matched)
 		d.TimeoutEnabled, d.TimeoutSeconds, d.TimeoutAction = false, 0, ""
 		return d, true
 	}
@@ -1727,9 +1740,41 @@ func (i *Interceptor) SetRulesForTest(rules []db.InterceptRule, enabledTools ...
 	i.mu.Unlock()
 }
 
-func ruleMatchesState(r compiledRule, ms *matchState) bool {
-	if r.bad {
+// isFileContentTool reports the tools that write file data. They run
+// nothing, so a seeded destructive-command deny rule (rm -rf, mkfs,
+// shutdown, ...) does not judge their content: a report or helper script
+// that mentions the command is data (#2588). A later call that runs the
+// command in its own command text is still refused; a later call that
+// invokes a written script by name (sh cleanup.sh) is judged on that
+// command text only, not on the script body, which this matcher cannot
+// read. That trade is deliberate: the rules are a tripwire on command
+// text, and the boundary that keeps a script from deleting outside the
+// workspace is the Landlock worker policy (landlock.WorkerPolicy), not a
+// content scan that downloaded or generated scripts would bypass anyway.
+// Custom rules and operator-edited rows keep matching the raw input.
+func isFileContentTool(toolName string) bool {
+	switch toolName {
+	case "Write", "Edit", "MultiEdit":
 		return true
+	}
+	return false
+}
+
+func ruleMatchesState(r compiledRule, ms *matchState) bool {
+	_, ok := ruleMatchText(r, ms)
+	return ok
+}
+
+// ruleMatchText is ruleMatchesState, also returning the text that matched
+// (empty for argv rules, tool_name rules and a rule that cannot compile) so
+// a refusal can name what triggered it.
+func ruleMatchText(r compiledRule, ms *matchState) (string, bool) {
+	if r.bad {
+		return "", true
+	}
+	if r.Action == "deny" && r.MatchTarget == "tool_input" && isFileContentTool(ms.toolName) &&
+		db.BuiltinDestructiveCommandRule(r.Name, r.Pattern) {
+		return "", false
 	}
 	if r.MatchType == "argv" {
 		// Bash only, on the parsed command; match_target is always tool_input.
@@ -1740,18 +1785,18 @@ func ruleMatchesState(r compiledRule, ms *matchState) bool {
 		// counts as a match here; Match asks for it instead (ruleMatchState).
 		if r.Action == "allow" {
 			if !r.allowOK || r.MatchTarget != "tool_input" {
-				return false
+				return "", false
 			}
 			prefix, ok := ms.argvAllowPrefix()
-			return ok && slices.Equal(prefix, r.argv)
+			return "", ok && slices.Equal(prefix, r.argv)
 		}
 		if r.Action == "deny" || r.Action == "ask" {
 			if r.MatchTarget != "tool_input" {
-				return false
+				return "", false
 			}
-			return ms.matchShellArgv(r.argv) != argvNoMatch
+			return "", ms.matchShellArgv(r.argv) != argvNoMatch
 		}
-		return false
+		return "", false
 	}
 	var subject, lower string
 	var lowerOK bool
@@ -1761,10 +1806,13 @@ func ruleMatchesState(r compiledRule, ms *matchState) bool {
 	case "tool_input":
 		subject, lower, lowerOK = ms.rawSubject()
 	default:
-		return false
+		return "", false
 	}
-	if textRuleMatchesFast(r, subject, lower, lowerOK) {
-		return true
+	if matched, ok := textRuleMatch(r, subject, lower, lowerOK); ok {
+		if r.MatchTarget != "tool_input" {
+			matched = ""
+		}
+		return matched, true
 	}
 	// Bash runs a command only after it removes quotes and backslashes and
 	// decodes $'...', so r\m -rf runs rm -rf. A deny or ask rule also meets
@@ -1772,28 +1820,50 @@ func ruleMatchesState(r compiledRule, ms *matchState) bool {
 	// allow rule meets the text as written only, so decoding never widens what
 	// it allows.
 	if r.MatchTarget != "tool_input" || (r.Action != "deny" && r.Action != "ask") {
-		return false
+		return "", false
 	}
 	for _, dec := range ms.decodedInputs() {
-		if textRuleMatchesFast(r, dec.raw, dec.lower, dec.lowerOK) {
-			return true
+		if matched, ok := textRuleMatch(r, dec.raw, dec.lower, dec.lowerOK); ok {
+			return matched, true
 		}
 	}
-	return false
+	return "", false
 }
 
-// textRuleMatchesFast checks the sound ASCII needle prefilter before running RE2.
-func textRuleMatchesFast(r compiledRule, subject, lower string, lowerOK bool) bool {
+// textRuleMatch checks the sound ASCII needle prefilter before running RE2,
+// returning the matched text.
+func textRuleMatch(r compiledRule, subject, lower string, lowerOK bool) (string, bool) {
 	if r.MatchType == "regex" {
 		if r.re == nil {
-			return false
+			return "", false
 		}
 		if lowerOK && len(r.reNeedles) > 0 && !needlesMayMatch(lower, r.reNeedles) {
-			return false
+			return "", false
 		}
-		return r.re.MatchString(subject)
+		loc := r.re.FindStringIndex(subject)
+		if loc == nil {
+			return "", false
+		}
+		return subject[loc[0]:loc[1]], true
 	}
-	return strings.Contains(subject, r.Pattern)
+	if strings.Contains(subject, r.Pattern) {
+		return r.Pattern, true
+	}
+	return "", false
+}
+
+// appendMatchedText names the matched text in a refusal, bounded so a long
+// match cannot flood the message. The text is the worker's own submitted
+// input, quoted so control characters cannot forge extra lines.
+func appendMatchedText(message, matched string) string {
+	if matched == "" {
+		return message
+	}
+	const maxMatched = 80
+	if runes := []rune(matched); len(runes) > maxMatched {
+		matched = string(runes[:maxMatched]) + "..."
+	}
+	return message + " (matched " + strconv.Quote(matched) + ")"
 }
 
 func defaultMessage(action, name string) string {
